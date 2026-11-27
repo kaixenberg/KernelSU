@@ -270,6 +270,8 @@ static struct ksu_dirty_rule ksu_dirty_rules[] = {
     { "u:r:kernel:s0",        "u:object_r:adb_data_file:s0" },
     /* NidhiKernel: LSPosed / Zygisk policy; DirtySepolicy checks it */
     { "u:r:system_server:s0", "u:r:system_server:s0", "process", "execmem" },
+    /* NidhiKernel: LSPosed policy; DirtySepolicy reports "found LSPosed" */
+    { "u:r:system_server:s0", "u:object_r:apk_data_file:s0", "file", "execute" },
 };
 
 /* bits of the access vector to report as denied; ~0 for the whole pair */
