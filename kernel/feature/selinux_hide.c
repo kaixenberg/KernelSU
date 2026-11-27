@@ -145,7 +145,7 @@ out:
     mutex_unlock(&ksu_hide_list_mutex);
 }
 
-static bool ksu_should_hide_context(const char *str)
+static bool __maybe_unused ksu_should_hide_context(const char *str)
 {
     struct ksu_hide_buf *buf;
     size_t off;
@@ -191,33 +191,145 @@ static bool ksu_should_hide_context(const char *str)
     return false;
 }
 
+/*
+ * NidhiKernel: rename every tracked type in buf to an equal-length name
+ * that can't exist (SELinux type names are lowercase), so the stock
+ * selinuxfs / setprocattr handler rejects it the same way it rejects any
+ * unknown type: same parse path and timing, same errno (EACCES before
+ * parsing where the caller lacks the permission), and the selinuxfs
+ * transaction is consumed as usual. Returning -EINVAL ourselves skipped
+ * all of that and was measurable (DuckDetector: same-FD early return,
+ * ksu_types timing).
+ */
+static bool ksu_disguise_hidden_types(char *str)
+{
+    struct ksu_hide_buf *buf;
+    bool changed = false;
+    size_t off;
+
+    rcu_read_lock();
+    buf = rcu_dereference(ksu_hide_type_list);
+    if (buf) {
+        off = 0;
+        while (off < buf->len) {
+            const char *entry = buf->data + off;
+            size_t elen = strlen(entry);
+            char *hit = str;
+
+            while (elen > 2 && (hit = strstr(hit, entry))) {
+                size_t i;
+
+                for (i = 1; i + 1 < elen; i++)
+                    if (hit[i] >= 'a' && hit[i] <= 'z')
+                        hit[i] -= 'a' - 'A';
+                changed = true;
+                hit += elen - 1;
+            }
+            off += elen + 1;
+        }
+    }
+    rcu_read_unlock();
+    return changed;
+}
+
+/*
+ * Call a stock write handler with a kernel buffer. 4.19 still has
+ * set_fs(), so copy_from_user() in the handler reads kbuf.
+ */
+static __nocfi ssize_t ksu_call_write_kbuf(
+    ssize_t (*fn)(struct file *, const char __user *, size_t, loff_t *),
+    struct file *file, const char *kbuf, size_t size, loff_t *pos)
+{
+    mm_segment_t old_fs = get_fs();
+    ssize_t ret;
+
+    set_fs(KERNEL_DS);
+    ret = fn(file, (const char __user *)kbuf, size, pos);
+    set_fs(old_fs);
+    return ret;
+}
+
 struct ksu_dirty_rule {
     const char *scon;
     const char *tcon;
+    /* NULL: hide every permission of the pair; else only this one */
+    const char *tclass;
+    const char *perm;
+    u32 tclass_val; /* resolved from selinuxfs at post-fs-data */
+    u32 perm_bit;
 };
 
-static const struct ksu_dirty_rule ksu_dirty_rules[] = {
+static struct ksu_dirty_rule ksu_dirty_rules[] = {
     { "u:r:shell:s0",         "u:r:su:s0"                   },
     { "u:r:adbd:s0",          "u:r:adbroot:s0"              },
     { "u:r:zygote:s0",        "u:object_r:adb_data_file:s0" },
     { "u:r:magisk:s0",        "u:r:droidspacesd:s0"         },
     { "u:r:su:s0",            "u:r:droidspacesd:s0"         },
     { "u:r:system_server:s0", "u:r:droidspacesd:s0"         },
+    /* NidhiKernel: KernelSU's own kernel -> adb_data_file rules */
+    { "u:r:kernel:s0",        "u:object_r:adb_data_file:s0" },
+    /* NidhiKernel: LSPosed / Zygisk policy; DirtySepolicy checks it */
+    { "u:r:system_server:s0", "u:r:system_server:s0", "process", "execmem" },
 };
 
-static bool ksu_is_dirty_access_query(const char *scon, const char *tcon)
+/* bits of the access vector to report as denied; ~0 for the whole pair */
+static u32 ksu_dirty_access_mask(const char *scon, const char *tcon,
+                                 unsigned int tclass)
 {
+    u32 mask = 0;
     int i;
 
     for (i = 0; i < ARRAY_SIZE(ksu_dirty_rules); i++) {
         const struct ksu_dirty_rule *r = &ksu_dirty_rules[i];
-        if (!strcmp(scon, r->scon) && !strcmp(tcon, r->tcon))
-            return true;
+
+        if (strcmp(scon, r->scon) || strcmp(tcon, r->tcon))
+            continue;
+        if (!r->perm)
+            return ~0U;
+        if (r->tclass_val && r->tclass_val == tclass)
+            mask |= r->perm_bit;
     }
-    return false;
+    return mask;
 }
 
-static void ksu_fix_access_response(void *private_data, bool deny)
+static u32 ksu_read_selinuxfs_u32(const char *path)
+{
+    struct file *f;
+    char buf[16] = { 0 };
+    loff_t pos = 0;
+    u32 val = 0;
+
+    f = filp_open(path, O_RDONLY, 0);
+    if (IS_ERR(f))
+        return 0;
+    if (kernel_read(f, buf, sizeof(buf) - 1, &pos) > 0 && kstrtou32(strim(buf), 10, &val))
+        val = 0;
+    filp_close(f, NULL);
+    return val;
+}
+
+static void ksu_resolve_dirty_rule_perms(void)
+{
+    char path[128];
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(ksu_dirty_rules); i++) {
+        struct ksu_dirty_rule *r = &ksu_dirty_rules[i];
+        u32 pv;
+
+        if (!r->perm || r->tclass_val)
+            continue;
+        snprintf(path, sizeof(path), "/sys/fs/selinux/class/%s/index", r->tclass);
+        r->tclass_val = ksu_read_selinuxfs_u32(path);
+        snprintf(path, sizeof(path), "/sys/fs/selinux/class/%s/perms/%s", r->tclass, r->perm);
+        pv = ksu_read_selinuxfs_u32(path);
+        r->perm_bit = (pv >= 1 && pv <= 32) ? 1U << (pv - 1) : 0;
+        pr_info("selinux_hide: dirty rule %s %s %s: class %u bit 0x%x\n",
+                r->scon, r->tcon, r->perm, r->tclass_val, r->perm_bit);
+    }
+}
+
+static void ksu_fix_access_response(void *private_data, u32 deny_mask)
 {
     struct simple_transaction_argresp *ar = private_data;
     unsigned int allowed, ff, auditallow, auditdeny, flags, seqno;
@@ -231,11 +343,15 @@ static void ksu_fix_access_response(void *private_data, bool deny)
                &allowed, &ff, &auditallow, &auditdeny, &seqno, &flags) != 6)
         return;
 
-    if (deny) {
+    if (deny_mask == ~0U) {
         allowed    = 0;
         auditallow = 0;
         auditdeny  = 0xffffffff;
         flags      = 0;
+    } else if (deny_mask) {
+        allowed    &= ~deny_mask;
+        auditallow &= ~deny_mask;
+        auditdeny  |= deny_mask;
     }
 
     seqno = 1;
@@ -308,31 +424,26 @@ static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf,
         goto passthrough;
     kbuf[len] = 0;
 
-    if (ino == KSU_SEL_CONTEXT_INO) {
-        if (ksu_should_hide_context(kbuf)) {
-            pr_info_ratelimited("selinux_hide: blocked context: %.40s\n", kbuf);
-            return -EINVAL;
-        }
+    /* a hidden type anywhere: the stock handler sees an unknown type */
+    if (size == len && ksu_disguise_hidden_types(kbuf))
+        return ksu_call_write_kbuf(orig_sel_write, file, kbuf, size, pos);
+
+    if (ino == KSU_SEL_CONTEXT_INO)
         goto passthrough;
-    }
 
     ret = orig_sel_write(file, ubuf, size, pos);
     if (ret <= 0)
         return ret;
 
     {
-        bool deny = false;
+        u32 deny_mask = 0;
         char scon[128], tcon[128];
         unsigned int tclass_num;
 
-        if (ksu_should_hide_context(kbuf))
-            deny = true;
+        if (sscanf(kbuf, "%127s %127s %u", scon, tcon, &tclass_num) == 3)
+            deny_mask = ksu_dirty_access_mask(scon, tcon, tclass_num);
 
-        if (sscanf(kbuf, "%127s %127s %u", scon, tcon, &tclass_num) == 3 &&
-            ksu_is_dirty_access_query(scon, tcon))
-            deny = true;
-
-        ksu_fix_access_response(file->private_data, deny);
+        ksu_fix_access_response(file->private_data, deny_mask);
     }
 
     return ret;
@@ -346,7 +457,7 @@ static struct file_operations *g_proc_attr_fops;
 
 static __nocfi ssize_t ksu_proc_pid_attr_write(struct file *file, const char __user *ubuf, size_t size, loff_t *pos)
 {
-    char kbuf[128];
+    char kbuf[256];
     size_t len;
     const char *attr_name;
 
@@ -364,10 +475,8 @@ static __nocfi ssize_t ksu_proc_pid_attr_write(struct file *file, const char __u
         goto passthrough;
     kbuf[len] = '\0';
 
-    if (ksu_should_hide_context(kbuf)) {
-        pr_info_ratelimited("selinux_hide: attr/current blocked: %.40s\n", kbuf);
-        return -EINVAL;
-    }
+    if (size == len && ksu_disguise_hidden_types(kbuf))
+        return ksu_call_write_kbuf(orig_proc_pid_attr_write, file, kbuf, size, pos);
 
 passthrough:
     return orig_proc_pid_attr_write(file, ubuf, size, pos);
@@ -556,6 +665,7 @@ void ksu_selinux_hide_handle_second_stage(void)
 
 void ksu_selinux_hide_handle_post_fs_data(void)
 {
+    ksu_resolve_dirty_rule_perms();
     if (!READ_ONCE(ksu_fake_status_page))
         ksu_prepare_fake_status_page();
     ksu_hook_status_open();
