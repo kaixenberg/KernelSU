@@ -4,6 +4,7 @@
 #include <linux/printk.h>
 #include <linux/workqueue.h>
 
+#include "feature/susfs_integration.h"
 #include "feature/selinux_hide.h"
 
 #include "policy/allowlist.h"
@@ -110,4 +111,5 @@ void on_boot_completed(void)
     pr_info("on_boot_completed!\n");
     track_throne(true);
     ksu_avc_spoof_late_init();
+    ksu_susfs_on_boot_completed();
 }

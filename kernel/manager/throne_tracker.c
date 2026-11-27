@@ -1,3 +1,4 @@
+#include "feature/susfs_integration.h"
 #include "ksu.h"
 #include "linux/cred.h"
 #include "linux/namei.h"
@@ -423,6 +424,8 @@ out:
 out_revert_cred:
 	revert_creds(old_cred);
 	mutex_unlock(&throne_tracker_mutex);
+
+	ksu_susfs_on_packages_changed();
 }
 
 void __init ksu_throne_tracker_init()

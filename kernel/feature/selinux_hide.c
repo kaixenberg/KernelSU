@@ -526,6 +526,9 @@ static int ksu_selinux_hide_init_thread(void *data)
     ksu_selinux_hide_add_type("xposed_data");
     ksu_selinux_hide_add_type("msd_app");
     ksu_selinux_hide_add_type("msd_daemon");
+    // NidhiKernel: ROMs declare adbroot in system_ext policy without
+    // shipping adb_root; detectors probe u:r:adbroot:s0
+    ksu_selinux_hide_add_type("adbroot");
 
 try_again:
     if (ksu_prepare_fake_status_page()) {

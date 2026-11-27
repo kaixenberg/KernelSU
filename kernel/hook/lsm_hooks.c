@@ -5,6 +5,7 @@
 #include <linux/err.h>
 #include <linux/atomic.h>
 
+#include "feature/susfs_integration.h"
 #include "klog.h" // IWYU pragma: keep
 #include "runtime/ksud_boot.h"
 #include "compat/kernel_compat.h"
@@ -103,6 +104,9 @@ static int ksu_task_fix_setuid(struct cred *new, const struct cred *old,
 			       int flags)
 {
 	kuid_t new_uid = new->uid;
+
+	// SuSFS marks, before (and independent of) KernelSU's umount
+	ksu_susfs_handle_setresuid(old, new_uid.val);
 
 	return ksu_handle_setresuid(old->uid.val, new_uid.val);
 }

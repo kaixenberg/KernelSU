@@ -1,3 +1,4 @@
+#include "feature/susfs_integration.h"
 #include "selinux.h"
 #include "linux/cred.h"
 #include "linux/sched.h"
@@ -208,6 +209,8 @@ void cache_sid(void)
     } else {
         pr_info("Cached ksu_file SID: %u\n", ksu_file_sid);
     }
+
+    ksu_susfs_cache_sid();
 }
 
 /*
