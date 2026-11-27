@@ -424,15 +424,18 @@ static __nocfi ssize_t ksu_sel_write(struct file *file, const char __user *ubuf,
         goto passthrough;
     kbuf[len] = 0;
 
-    /* a hidden type anywhere: the stock handler sees an unknown type */
-    if (size == len && ksu_disguise_hidden_types(kbuf))
-        return ksu_call_write_kbuf(orig_sel_write, file, kbuf, size, pos);
-
-    if (ino == KSU_SEL_CONTEXT_INO)
+    if (size != len)
         goto passthrough;
 
-    ret = orig_sel_write(file, ubuf, size, pos);
-    if (ret <= 0)
+    /*
+     * A hidden type anywhere: the stock handler sees an unknown type.
+     * Every app write takes this same path (kernel buffer under
+     * KERNEL_DS), renamed or not, so the two can't be told apart by
+     * timing: set_fs() itself costs a few hundred ns on arm64.
+     */
+    ksu_disguise_hidden_types(kbuf);
+    ret = ksu_call_write_kbuf(orig_sel_write, file, kbuf, size, pos);
+    if (ino == KSU_SEL_CONTEXT_INO || ret <= 0)
         return ret;
 
     {
@@ -475,8 +478,11 @@ static __nocfi ssize_t ksu_proc_pid_attr_write(struct file *file, const char __u
         goto passthrough;
     kbuf[len] = '\0';
 
-    if (size == len && ksu_disguise_hidden_types(kbuf))
+    if (size == len) {
+        /* same path for every app write, see ksu_sel_write() */
+        ksu_disguise_hidden_types(kbuf);
         return ksu_call_write_kbuf(orig_proc_pid_attr_write, file, kbuf, size, pos);
+    }
 
 passthrough:
     return orig_proc_pid_attr_write(file, ubuf, size, pos);
