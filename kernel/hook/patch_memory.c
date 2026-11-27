@@ -17,6 +17,7 @@
 
 #if defined(__aarch64__)
 
+
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (C) 2023 bmax121. All Rights Reserved.
@@ -31,6 +32,7 @@
 #include "linux/stop_machine.h"
 #include "asm/cacheflush.h"
 #include "asm-generic/fixmap.h"
+#include <asm/pgtable.h>
 
 // https://github.com/fuqiuluo/ovo/blob/f7da411458e87d32438dc14fce5a3313ed0c967e/ovo/mmuhack.c#L21
 
@@ -38,6 +40,19 @@
 // init_mm page tables. Returns the physical address on success, or writes
 // a non-zero error to *err. Callers must check *err before using the result,
 // since physical address 0 is a valid address.
+/*
+ * pmd_leaf()/pud_leaf() are 5.6+. Before that arm64 spells them
+ * pmd_sect()/pud_sect(); without them the walk below treats the
+ * section (block) mappings of kernel rodata as bad entries and the
+ * syscall table can't be patched ("failed to find phy addr").
+ */
+#if !defined(pmd_leaf) && defined(pmd_sect)
+#define pmd_leaf(pmd) pmd_sect(pmd)
+#endif
+#if !defined(pud_leaf) && defined(pud_sect)
+#define pud_leaf(pud) pud_sect(pud)
+#endif
+
 unsigned long phys_from_virt(unsigned long addr, int *err)
 {
     struct mm_struct *mm = &init_mm;
