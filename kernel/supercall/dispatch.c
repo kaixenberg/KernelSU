@@ -547,7 +547,9 @@ static int do_get_hook_mode(void __user *arg)
 	struct ksu_get_hook_mode_cmd cmd = {0};
 	const char *type = "Kprobes";
 
-#ifndef KSU_KPROBES_HOOK
+#if defined(KSU_SYSCALL_TABLE_HOOK)
+	type = "Syscall table";
+#elif !defined(KSU_KPROBES_HOOK)
 	type = "Manual";
 #endif
 
